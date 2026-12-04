@@ -2,11 +2,10 @@
 // @name                    Jump to DeepWiki from Github
 // @name:zh-CN              Github 跳转至 DeepWiki
 // @namespace               http://tampermonkey.net/
-// @version                 0.2.4
+// @version                 0.3.2
 // @description             Add an anchor to jump to DeepWiki from Github
 // @description:zh-CN       在 Github 页面添加一个链接，跳转至 DeepWiki
 // @match                   *://github.com/*
-// @include                 *://*github*/
 // @require                 https://github.com/johan456789/userscripts/raw/main/utils/logger.js
 // @license                 MIT
 // @downloadURL             https://github.com/johan456789/userscripts/raw/refs/heads/main/github-deepwiki.js
@@ -16,38 +15,45 @@
 // originally from https://greasyfork.org/en/scripts/534147-jump-to-deepwiki-from-github
 
 const logger = Logger("[Github-DeepWiki]");
-const DESKTOP_README_LINK_SELECTOR = '.hide-sm.hide-md a[href="#readme-ov-file"]';
-const MOBILE_META_CONTAINER_SELECTOR = '#responsive-meta-container .d-block.d-md-none.mb-2';
+// The React repo overview renders the About section twice: a sidebar copy for wide
+// screens and a header copy for narrow screens. Class names are CSS-module hashed.
+const DESKTOP_ABOUT_SELECTOR = '[class*="sidebarSection__"][class*="HideWhenNarrow__"]';
+const MOBILE_ABOUT_SELECTOR = '[class*="NarrowOnly__"] [class*="sidebarSection__"]';
+// Refined GitHub hides the Readme link, so fall back to the Activity link
+const ANCHOR_LINK_SELECTORS = ['a[href="#readme-ov-file"]', 'a[href$="/activity"]'];
 
 const labelText = 'DeepWiki';
 
 const PLACEMENTS = [
     {
         existingSelector: '.deepwiki-anchor-desktop',
-        observerSelector: DESKTOP_README_LINK_SELECTOR,
-        getInsertionPoint: getDesktopInsertionPoint,
+        sectionSelector: DESKTOP_ABOUT_SELECTOR,
         wrapperClassName: 'mt-2 deepwiki-anchor deepwiki-anchor-desktop',
         anchorClassName: 'Link--muted',
-        iconClassName: 'mr-2 size-4 transform transition-transform duration-700 group-hover:rotate-180 [&_path]:stroke-0',
+        iconClassName: 'mr-2',
         text: labelText,
         logMessage: 'Inserted desktop DeepWiki link:'
     },
     {
         existingSelector: '.deepwiki-anchor-mobile',
-        observerSelector: MOBILE_META_CONTAINER_SELECTOR,
-        getInsertionPoint: getMobileInsertionPoint,
-        wrapperClassName: 'mb-2 deepwiki-anchor deepwiki-anchor-mobile',
+        sectionSelector: MOBILE_ABOUT_SELECTOR,
+        wrapperClassName: 'mt-2 deepwiki-anchor deepwiki-anchor-mobile',
         anchorClassName: 'Link--muted',
-        iconClassName: 'octicon mr-1 mr-sm-1 mr-md-2 mr-lg-2',
+        iconClassName: 'mr-2',
         text: labelText,
-        logMessage: 'Inserted mobile DeepWiki link before license:'
+        logMessage: 'Inserted mobile DeepWiki link:'
     }
 ];
 
-// 判断当前path是否是一个 github repo，且位于项目的主页面
-function isGithubRepo(path) {
-    const normalizedPath = path.replace(/\/$/, '');
-    return (normalizedPath.split('/').length === 3);
+// The overview is served at /owner/repo and /owner/repo/tree/<branch>, so rely on the
+// About section (rendered only on the overview) instead of matching the URL shape.
+function getRepoPath() {
+    const nwo = document.querySelector('meta[name="current-repo-nwo"]')?.content;
+    if (nwo) {
+        return `/${nwo}`;
+    }
+    const [owner, repo] = window.location.pathname.split('/').filter(Boolean);
+    return owner && repo ? `/${owner}/${repo}` : null;
 }
 
 function createDeepWikiIcon() {
@@ -100,70 +106,43 @@ function renderPlacementLink(placement, href) {
     return wrapper;
 }
 
-function getDesktopInsertionPoint() {
-    const readmeAnchor = document.querySelector(DESKTOP_README_LINK_SELECTOR);
-    const readmeDiv = readmeAnchor?.closest('div.mt-2');
-    if (!readmeDiv) {
-        logger("Desktop Readme sidebar link not found for selector:", DESKTOP_README_LINK_SELECTOR);
-        return null;
-    }
-    const container = readmeDiv.parentElement;
-    if (!container) {
-        logger("Desktop Readme container parent not found.");
+function getInsertionPoint(placement) {
+    const section = document.querySelector(placement.sectionSelector);
+    if (!section) {
         return null;
     }
 
-    return { parent: container, before: readmeDiv };
+    for (const selector of ANCHOR_LINK_SELECTORS) {
+        const linkDiv = section.querySelector(selector)?.closest('div.mt-2');
+        if (linkDiv?.parentElement) {
+            return { parent: linkDiv.parentElement, before: linkDiv };
+        }
+    }
+    return null;
 }
 
-function getMobileInsertionPoint() {
-    const mobileMetaContainer = document.querySelector(MOBILE_META_CONTAINER_SELECTOR);
-    if (!mobileMetaContainer) {
-        logger("Mobile meta container not found for selector:", MOBILE_META_CONTAINER_SELECTOR);
-        return null;
-    }
-
-    const mobileChildren = Array.from(mobileMetaContainer.children);
-    const licenseHeading = mobileChildren.find((element) => {
-        return element.matches('h3.sr-only') && element.textContent?.trim() === 'License';
-    });
-    const licenseBlock = licenseHeading?.nextElementSibling?.matches('div.mb-2')
-        ? licenseHeading.nextElementSibling
-        : mobileChildren.find((element) => {
-            return element.matches('div.mb-2') &&
-                element.querySelector('a.Link--muted[href*="/LICENSE"], a.Link--muted[href*="license"]');
-        });
-
-    if (!licenseBlock) {
-        logger("Mobile license block not found.");
-        return null;
-    }
-
-    return { parent: mobileMetaContainer, before: licenseBlock };
-}
-
-function insertDeepWikiLink(placement) {
+function insertDeepWikiLink(placement, repoPath) {
     if (document.querySelector(placement.existingSelector)) {
         return;
     }
 
-    const insertionPoint = placement.getInsertionPoint();
+    const insertionPoint = getInsertionPoint(placement);
     if (!insertionPoint) {
         return;
     }
 
-    const deepwikiUrl = `https://deepwiki.com${window.location.pathname}`;
+    const deepwikiUrl = `https://deepwiki.com${repoPath}`;
     const element = renderPlacementLink(placement, deepwikiUrl);
     insertionPoint.parent.insertBefore(element, insertionPoint.before);
     logger(placement.logMessage, deepwikiUrl);
 }
 
 function checkAndCreateUI() {
-    const path = window.location.pathname;
-    if (!isGithubRepo(path)) {
+    const repoPath = getRepoPath();
+    if (!repoPath) {
         return;
     }
-    PLACEMENTS.forEach(insertDeepWikiLink);
+    PLACEMENTS.forEach((placement) => insertDeepWikiLink(placement, repoPath));
 }
 
 (function () {
@@ -176,7 +155,7 @@ function checkAndCreateUI() {
     // 监听页面变化
     const observer = new MutationObserver((mutations) => {
         // 检查 Readme 入口是否存在
-        if (PLACEMENTS.some((placement) => document.querySelector(placement.observerSelector))) {
+        if (PLACEMENTS.some((placement) => document.querySelector(placement.sectionSelector))) {
             checkAndCreateUI();
         }
     });
