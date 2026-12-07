@@ -5,7 +5,7 @@
 // @include        https://*.wikipedia.org/wiki/*
 // @include        https://zh.wikipedia.org/*/*
 // @description    Rearranges the "other languages" section of Wikipedia
-// @version        1.4.0
+// @version        1.4.2
 // @run-at         document-end
 // @require        https://github.com/johan456789/userscripts/raw/main/utils/logger.js
 // @updateURL      https://github.com/johan456789/userscripts/raw/main/wikipedia-rearrange-language-selectors.js
@@ -46,43 +46,9 @@
     "wikipedia-rearrange-languages-vector-2022";
   const VECTOR_2022_CAPTURING_CLASS =
     "wikipedia-rearrange-languages-capturing";
-
-  function waitForElement(selector, timeoutMs) {
-    const existing = document.querySelector(selector);
-    if (existing) return Promise.resolve(existing);
-
-    return new Promise((resolve) => {
-      let done = false;
-      const observer = new MutationObserver(() => {
-        const el = document.querySelector(selector);
-        if (el && !done) {
-          done = true;
-          observer.disconnect();
-          resolve(el);
-        }
-      });
-      observer.observe(document.body, { childList: true, subtree: true });
-
-      setTimeout(() => {
-        if (!done) {
-          done = true;
-          observer.disconnect();
-          resolve(null);
-        }
-      }, timeoutMs);
-
-      const poll = setInterval(() => {
-        const el = document.querySelector(selector);
-        if (el && !done) {
-          done = true;
-          observer.disconnect();
-          clearInterval(poll);
-          resolve(el);
-        }
-      }, 200);
-      setTimeout(() => clearInterval(poll), timeoutMs);
-    });
-  }
+  const LANGUAGE_BUTTON_SELECTOR = "#p-lang-btn, #p-lang-btn-sticky-header";
+  const MENU_OPEN_TIMEOUT_MS = 8000;
+  const MENU_LATE_WATCH_MS = 10000;
 
   init().catch((error) => {
     logger.error("Initialization failed.", error);
@@ -179,25 +145,43 @@
         : [];
     insertLanguagePortlet(sidebar, initialGroups);
 
-    document.body.classList.add(VECTOR_2022_CAPTURING_CLASS);
+    const capture = startCapture();
 
     try {
-      let menu;
-      for (let attempt = 1; attempt <= 2; attempt++) {
+      // The ULS click handler is bound by ext.uls.interface, which is often
+      // still loading at document-end. Clicking before then only toggles the
+      // bare checkbox, so wait for the module (and preload the lazy menu).
+      await waitForUlsReady();
+      // If the user clicked the button themselves, leave the menu to them
+      // and only read it if it opens.
+      if (!capture.userTookOver) {
+        if (languageButton.checked) {
+          languageButton.checked = false;
+        }
         languageButton.click();
-        menu = await waitForElement(VECTOR_2022_MENU_SELECTOR, 500);
-        if (menu) break;
       }
+
+      const menu = await waitForVisibleMenu(MENU_OPEN_TIMEOUT_MS);
 
       if (!menu) {
         logger.warn("Could not open the Vector 2022 language menu.");
+        if (!capture.userTookOver) {
+          // The menu may still render later; close it if it does, unless
+          // the user starts using it in the meantime.
+          await closeMenuIfItAppears(
+            languageButton,
+            MENU_LATE_WATCH_MS,
+            () => capture.userTookOver
+          );
+        }
         return;
       }
 
       await waitForStableDOM(menu, 300, 5000);
       const languageGroups = readLanguageGroups(menu);
-      languageButton.click();
-      await delay(50);
+      if (!capture.userTookOver) {
+        await closeMenu(menu, languageButton);
+      }
 
       if (languageGroups.length === 0) {
         logger.warn(
@@ -209,7 +193,134 @@
       updateLanguagePortlet(languageGroups);
       logger("Updated Vector 2022 language portlet.");
     } finally {
+      capture.stop();
+    }
+  }
+
+  // Hides the ULS menu while the script reads it. A real (trusted) click on
+  // the language button means the user wants the menu: stop hiding it, and
+  // stop the script from opening or closing it.
+  function startCapture() {
+    const state = { userTookOver: false, stop };
+
+    function onClick(event) {
+      if (
+        !event.isTrusted ||
+        !event.target.closest?.(LANGUAGE_BUTTON_SELECTOR)
+      ) {
+        return;
+      }
+
+      state.userTookOver = true;
+      const menu = document.querySelector(VECTOR_2022_MENU_SELECTOR);
+      if (isMenuVisible(menu)) {
+        // The script already opened it (hidden); this click would toggle it
+        // closed. Swallow it so revealing the menu is the whole effect.
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      }
+      stop();
+    }
+
+    function stop() {
       document.body.classList.remove(VECTOR_2022_CAPTURING_CLASS);
+      document.removeEventListener("click", onClick, true);
+    }
+
+    document.body.classList.add(VECTOR_2022_CAPTURING_CLASS);
+    document.addEventListener("click", onClick, true);
+    return state;
+  }
+
+  function getMw() {
+    if (window.mw?.loader?.using) return window.mw;
+    if (typeof unsafeWindow !== "undefined" && unsafeWindow.mw?.loader?.using) {
+      return unsafeWindow.mw;
+    }
+    return null;
+  }
+
+  async function waitForUlsReady() {
+    const deadline = Date.now() + MENU_OPEN_TIMEOUT_MS;
+    let mw = getMw();
+    while (!mw && Date.now() < deadline) {
+      await delay(100);
+      mw = getMw();
+    }
+    if (!mw) {
+      logger.warn("mw.loader is unavailable; clicking without waiting.");
+      return;
+    }
+
+    const modules = ["ext.uls.interface"];
+    if (mw.loader.getState("ext.uls.rewrite")) {
+      modules.push("ext.uls.rewrite");
+    }
+    await Promise.race([
+      mw.loader.using(modules).catch((error) => {
+        logger.warn("Failed to load ULS modules.", error);
+      }),
+      delay(Math.max(0, deadline - Date.now())),
+    ]);
+  }
+
+  function isMenuVisible(menu) {
+    // The ULS menu stays in the DOM with display:none after it is closed.
+    return (
+      menu &&
+      menu.isConnected &&
+      getComputedStyle(menu).display !== "none"
+    );
+  }
+
+  async function waitForVisibleMenu(timeoutMs, shouldStop = () => false) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline && !shouldStop()) {
+      const menu = document.querySelector(VECTOR_2022_MENU_SELECTOR);
+      if (isMenuVisible(menu)) return menu;
+      await delay(50);
+    }
+    return null;
+  }
+
+  async function closeMenu(menu, languageButton) {
+    const target = menu.querySelector("input") || menu;
+    target.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "Escape",
+        code: "Escape",
+        keyCode: 27,
+        bubbles: true,
+      })
+    );
+    await delay(50);
+
+    if (isMenuVisible(menu)) {
+      languageButton.click();
+      await delay(50);
+    }
+    if (isMenuVisible(menu)) {
+      logger.warn("Could not close the Vector 2022 language menu.");
+    }
+
+    if (languageButton.checked) {
+      languageButton.checked = false;
+    }
+    // ULS focuses its search box on open and hands focus back to the
+    // button on close; neither should keep focus after a background capture.
+    const active = document.activeElement;
+    if (active && (menu.contains(active) || active === languageButton)) {
+      active.blur();
+    }
+  }
+
+  async function closeMenuIfItAppears(languageButton, timeoutMs, shouldStop) {
+    const menu = await waitForVisibleMenu(timeoutMs, shouldStop);
+    if (shouldStop()) return;
+    if (menu) {
+      await closeMenu(menu, languageButton);
+    } else if (languageButton.checked) {
+      languageButton.checked = false;
     }
   }
 
